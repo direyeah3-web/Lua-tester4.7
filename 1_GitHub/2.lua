@@ -2597,6 +2597,17 @@ local function startBaselineHacks()
                         _G.JVC_SPEED_ENABLED=enabled
                         return true
                     end},
+                {Key="JVC_HighJump",UI=AliasMap.Switcher,Text="✦ HIGH JUMP  (9000)",ExpandIndex=0,
+                    GetFunc=function() return _G.JumpConfig and _G.JumpConfig.Enabled==true end,
+                    SetFunc=function(c,v)
+                        local enabled=(value(c,v)==true or value(c,v)==1)
+                        if type(_G.JVC_JumpSetEnabled)=="function" then
+                            return _G.JVC_JumpSetEnabled(enabled)
+                        end
+                        _G.JumpConfig=_G.JumpConfig or {JumpZVelocity=9000.0}
+                        _G.JumpConfig.Enabled=enabled
+                        return true
+                    end},
             }
             local function rangeItem(key,label,lo,hi,parent,get,set)
                 return {Key=key,UI=AliasMap.Slider,Text=label,Min=lo,Max=hi,ExpandHandle=parent,
@@ -4287,6 +4298,219 @@ local function startBaselineHacks()
 
         -- Keep the button and effect state coherent on hot reload and first load.
         pcall(_G.JVC_SpeedTick, nil, true)
+    end
+
+    -- JVC High Jump: adapted from the complete High Jump section in high jump.lua.
+    -- Keeps the original 9000.0 JumpZVelocity and 0.5-second refresh loop,
+    -- with a menu toggle and a safe restore path when switched OFF.
+    do
+        local jumpState = _G._JVC_JUMP_STATE
+        if type(jumpState) ~= "table" then
+            jumpState = {character=nil, movement=nil, originalValue=nil, appliedValue=nil}
+            _G._JVC_JUMP_STATE = jumpState
+        end
+
+        _G.JumpConfig = _G.JumpConfig or {}
+        if _G.JumpConfig.JumpZVelocity == nil then
+            _G.JumpConfig.JumpZVelocity = 9000.0
+        end
+        if _G.JumpConfig.Enabled == nil then
+            _G.JumpConfig.Enabled = true
+        end
+        _G.JumpConfig.JumpZVelocity = tonumber(_G.JumpConfig.JumpZVelocity) or 9000.0
+
+        local function jumpValid(object)
+            if object == nil or not slua or type(slua.isValid) ~= "function" then return false end
+            local ok, result = pcall(slua.isValid, object)
+            return ok and result == true
+        end
+
+        local function jumpGetLocalPlayerSafe()
+            local localPlayer, localController = nil, nil
+            pcall(function()
+                local data = require("GameLua.GameCore.Data.GameplayData")
+                if data and type(data.GetPlayerCharacter) == "function" then
+                    localPlayer = data.GetPlayerCharacter()
+                end
+                if data and type(data.GetPlayerController) == "function" then
+                    localController = data.GetPlayerController()
+                end
+            end)
+
+            if jumpValid(localPlayer) and jumpValid(localController) then
+                return localPlayer, localController
+            end
+
+            pcall(function()
+                if not slua or type(slua.getWorld) ~= "function" then return end
+                local world = slua.getWorld()
+                if not jumpValid(world) then return end
+                local netDriver = world.NetDriver
+                if not jumpValid(netDriver) then return end
+                local serverConnection = netDriver.ServerConnection
+                if not jumpValid(serverConnection) then return end
+                local pc = serverConnection.PlayerController
+                if not jumpValid(pc) then return end
+                localController = pc
+                local pawn = pc.AcknowledgedPawn
+                if jumpValid(pawn) then localPlayer = pawn end
+            end)
+            return localPlayer, localController
+        end
+
+        _G.GetLocalPlayerSafe = _G.GetLocalPlayerSafe or jumpGetLocalPlayerSafe
+
+        local function jumpGetMovement(character)
+            local movement = nil
+            pcall(function() movement = character.CharacterMovement end)
+            if not jumpValid(movement) then
+                pcall(function()
+                    if character.GetCharacterMovement then
+                        movement = character:GetCharacterMovement()
+                    end
+                end)
+            end
+            if not jumpValid(movement) then
+                pcall(function()
+                    if type(import) == "function" then
+                        local compClass = import("CharacterMovementComponent")
+                        if compClass then
+                            movement = character:GetComponentByClass(compClass)
+                        end
+                    end
+                end)
+            end
+            if jumpValid(movement) then return movement end
+            return nil
+        end
+
+        local function jumpRestore()
+            local movement = jumpState.movement
+            if jumpValid(movement) and jumpState.originalValue ~= nil then
+                pcall(function()
+                    local current = movement.JumpZVelocity
+                    local currentNumber = tonumber(current)
+                    local appliedNumber = tonumber(jumpState.appliedValue)
+                    if current == jumpState.appliedValue
+                        or (currentNumber and appliedNumber and math.abs(currentNumber-appliedNumber) < 0.001) then
+                        movement.JumpZVelocity = jumpState.originalValue
+                    end
+                end)
+            end
+            jumpState.character = nil
+            jumpState.movement = nil
+            jumpState.originalValue = nil
+            jumpState.appliedValue = nil
+        end
+
+        local function ApplyJumpBoost()
+            if not (_G.JumpConfig and _G.JumpConfig.Enabled == true) then
+                jumpRestore()
+                return false
+            end
+
+            local localPlayer = nil
+            pcall(function()
+                local data = require("GameLua.GameCore.Data.GameplayData")
+                if data and type(data.GetPlayerCharacter) == "function" then
+                    localPlayer = data.GetPlayerCharacter()
+                end
+            end)
+            if not jumpValid(localPlayer) then
+                localPlayer = jumpGetLocalPlayerSafe()
+            end
+            if not jumpValid(localPlayer) then
+                jumpRestore()
+                _G.JVC_JUMP_LAST_ERROR = "LOCAL_CHARACTER_UNAVAILABLE"
+                return false
+            end
+
+            local movement = jumpGetMovement(localPlayer)
+            if not jumpValid(movement) then
+                jumpRestore()
+                _G.JVC_JUMP_LAST_ERROR = "CHARACTER_MOVEMENT_UNAVAILABLE"
+                return false
+            end
+
+            if jumpState.character ~= localPlayer or jumpState.movement ~= movement then
+                jumpRestore()
+                local originalValue = nil
+                pcall(function() originalValue = movement.JumpZVelocity end)
+                if originalValue == nil then
+                    _G.JVC_JUMP_LAST_ERROR = "JUMP_Z_VELOCITY_UNAVAILABLE"
+                    return false
+                end
+                jumpState.character = localPlayer
+                jumpState.movement = movement
+                jumpState.originalValue = originalValue
+            end
+
+            local targetValue = tonumber(_G.JumpConfig.JumpZVelocity) or 9000.0
+            local ok, err = pcall(function()
+                if movement.JumpZVelocity ~= targetValue then
+                    movement.JumpZVelocity = targetValue
+                end
+            end)
+            if not ok then
+                _G.JVC_JUMP_LAST_ERROR = tostring(err)
+                return false
+            end
+            jumpState.appliedValue = targetValue
+            _G.JVC_JUMP_LAST_ERROR = nil
+            return true
+        end
+
+        _G.ApplyJumpBoost = ApplyJumpBoost
+
+        _G.JVC_JumpSetEnabled = function(enabled)
+            _G.JumpConfig.Enabled = enabled == true or enabled == 1
+            if _G.JumpConfig.Enabled then
+                pcall(ApplyJumpBoost)
+            else
+                jumpRestore()
+            end
+            return true
+        end
+
+        _G.JVC_JumpStatus = function()
+            return {
+                enabled = _G.JumpConfig and _G.JumpConfig.Enabled == true,
+                jumpZVelocity = tonumber(_G.JumpConfig and _G.JumpConfig.JumpZVelocity) or 9000.0,
+                applied = jumpState.appliedValue ~= nil,
+                hasCharacter = jumpState.character ~= nil,
+                lastError = _G.JVC_JUMP_LAST_ERROR,
+            }
+        end
+
+        local jumpRunnerToken = {}
+        _G.__JVC_JUMP_RUNNER = jumpRunnerToken
+        local function jumpSchedule(delay, callback)
+            if _G.__JVC_JUMP_RUNNER ~= jumpRunnerToken then return false end
+            local okTicker, ticker = pcall(require, "common.time_ticker")
+            if not okTicker or not ticker or type(ticker.AddTimerOnce) ~= "function" then
+                _G.JVC_JUMP_LAST_ERROR = "TIME_TICKER_UNAVAILABLE"
+                return false
+            end
+            local okSchedule, result = pcall(ticker.AddTimerOnce, delay, callback)
+            if not okSchedule or result == false then
+                _G.JVC_JUMP_LAST_ERROR = tostring(result)
+                return false
+            end
+            return true
+        end
+
+        local function JumpLoop()
+            if _G.__JVC_JUMP_RUNNER ~= jumpRunnerToken then return end
+            if _G.JumpConfig and _G.JumpConfig.Enabled == true then
+                pcall(ApplyJumpBoost)
+            end
+            jumpSchedule(0.5, JumpLoop)
+        end
+
+        if not jumpSchedule(3.0, JumpLoop) then
+            -- Preserve the reference behavior as closely as possible if the initial timer is unavailable.
+            pcall(ApplyJumpBoost)
+        end
     end
 
     local function g_vipserver_ESPGetCanvasLocalSize()
