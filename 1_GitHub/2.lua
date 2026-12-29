@@ -4082,7 +4082,7 @@ local function startBaselineHacks()
         local SPEED_RATE = 3.4
         local state = _G._JVC_SPEED_STATE
         if type(state) ~= "table" then
-            state = {modifyId = nil, char = nil}
+            state = {modifyId = nil, char = nil, comp = nil}
             _G._JVC_SPEED_STATE = state
         end
         if _G.JVC_SPEED_ENABLED == nil then _G.JVC_SPEED_ENABLED = false end
@@ -4283,17 +4283,20 @@ local function startBaselineHacks()
         end
 
         local function speedRestore()
-            local character, modifyId = state.char, state.modifyId
-            if character and modifyId then
+            local character, comp, modifyId = state.char, state.comp, state.modifyId
+            if comp == nil and speedValid(character) then
+                pcall(function() comp = character.AttrModifyComp end)
+            end
+            if comp and modifyId ~= nil then
                 pcall(function()
-                    local comp = character.AttrModifyComp
-                    if comp and comp.RemoveModifyItemFromCache then
+                    if comp.RemoveModifyItemFromCache then
                         comp:RemoveModifyItemFromCache(modifyId)
                     end
                 end)
             end
             state.modifyId = nil
             state.char = nil
+            state.comp = nil
         end
 
         local function speedApply(character)
@@ -4304,12 +4307,19 @@ local function startBaselineHacks()
                 _G.JVC_SPEED_LAST_ERROR = "ATTR_MODIFY_COMPONENT_UNAVAILABLE"
                 return false
             end
-            if state.char ~= character then
+            -- Rebind when either the pawn or its attribute component changes. Keeping
+            -- the component alongside the modifier ID lets cleanup target the owner
+            -- that actually received the modifier, even during pawn transitions.
+            if state.char ~= character or state.comp ~= comp then
                 speedRestore()
                 state.char = character
+                state.comp = comp
             end
             if state.modifyId ~= nil then return true end
             local ok, modifyId = pcall(function()
+                if type(comp.AddModifyItemAndCache) ~= "function" then
+                    error("SPEED_MODIFIER_API_UNAVAILABLE")
+                end
                 return comp:AddModifyItemAndCache("SpeedRate", 0, SPEED_RATE, true, character, false)
             end)
             if ok and modifyId ~= nil and modifyId ~= false then
@@ -4344,25 +4354,30 @@ local function startBaselineHacks()
 
         _G.JVC_SpeedTick = function(nowValue, force)
             local now = tonumber(nowValue)
-            if not now then now = g_vipserver_ESPNow() end
-            if force ~= true and lastSpeedTick ~= nil and now >= lastSpeedTick
-                and (now - lastSpeedTick) < 0.45 then
+            if not now or now ~= now or now == math.huge or now == -math.huge then
+                now = g_vipserver_ESPNow()
+            end
+            -- Prefer a monotonic Lua clock for throttling. The ESP timer clock can
+            -- pause if its own one-shot scheduler fails, which used to prevent the
+            -- FastTick fallback from retrying Speed after its first pass.
+            local tickClock = now
+            pcall(function()
+                if os and type(os.clock) == "function" then
+                    local clockValue = tonumber(os.clock())
+                    if clockValue and clockValue == clockValue and clockValue ~= math.huge
+                        and clockValue ~= -math.huge then
+                        tickClock = clockValue
+                    end
+                end
+            end)
+            if force ~= true and lastSpeedTick ~= nil and tickClock >= lastSpeedTick
+                and (tickClock - lastSpeedTick) < 0.45 then
                 return true
             end
-            lastSpeedTick = now
+            lastSpeedTick = tickClock
 
-            -- The active HUD canvas can be replaced when leaving Training Ground
-            -- and entering a live match. Refresh it before deciding button visibility.
-            local canvas = g_vipserver_ESPGetCanvas(true)
-            if not speedValid(canvas) then
-                speedRestore()
-                pcall(SpeedHackButton.Hide)
-                _G.JVC_SPEED_LAST_ERROR = "GAME_HUD_CANVAS_UNAVAILABLE"
-                return false
-            end
-
-            -- Do not rely only on GetPlayerCharacterSafety(): on some match states it
-            -- can briefly return nil although GameplayData or the controller has a pawn.
+            -- Resolve the gameplay pawn independently from the HUD. A temporary HUD
+            -- rebuild must never remove an active Speed modifier from a valid pawn.
             local character = g_vipserver_ESPGetLocalCharacter()
             if not speedValid(character) then
                 local pc = g_vipserver_ESPGetController()
@@ -4373,23 +4388,28 @@ local function startBaselineHacks()
                 end
             end
 
-            -- Keep the button visible while the local pawn is being initialized. The
-            -- enabled state is preserved and the modifier is applied when a pawn exists.
-            pcall(SpeedHackButton.Show)
             if not speedValid(character) then
                 speedRestore()
                 _G.JVC_SPEED_LAST_ERROR = "LOCAL_CHARACTER_TEMPORARILY_UNAVAILABLE"
-                speedButtonUpdate()
-                return false
-            end
-
-            if _G.JVC_SPEED_ENABLED == true then
+            elseif _G.JVC_SPEED_ENABLED == true then
                 speedApply(character)
             else
                 speedRestore()
+                _G.JVC_SPEED_LAST_ERROR = nil
+            end
+
+            -- HUD availability controls only the floating button, not the gameplay
+            -- modifier. Retry canvas discovery every tick so a match HUD can recover.
+            local canvas = g_vipserver_ESPGetCanvas(true)
+            if speedValid(canvas) then
+                pcall(SpeedHackButton.Show)
+                _G.JVC_SPEED_UI_LAST_ERROR = nil
+            else
+                pcall(SpeedHackButton.Hide)
+                _G.JVC_SPEED_UI_LAST_ERROR = "GAME_HUD_CANVAS_UNAVAILABLE"
             end
             speedButtonUpdate()
-            return true
+            return speedValid(character) and (_G.JVC_SPEED_ENABLED ~= true or state.modifyId ~= nil)
         end
 
         -- Keep the button and effect state coherent on hot reload and first load.
@@ -4560,9 +4580,9 @@ local function startBaselineHacks()
 
         _G.JVC_JumpSetEnabled = function(enabled)
             _G.JumpConfig.Enabled = enabled == true or enabled == 1
-            if _G.JumpConfig.Enabled then
-                pcall(ApplyJumpBoost)
-            else
+            if type(_G.JVC_JumpTick) == "function" then
+                pcall(_G.JVC_JumpTick, nil, true)
+            elseif not _G.JumpConfig.Enabled then
                 jumpRestore()
             end
             return true
@@ -4578,35 +4598,55 @@ local function startBaselineHacks()
             }
         end
 
-        local jumpRunnerToken = {}
-        _G.__JVC_JUMP_RUNNER = jumpRunnerToken
-        local function jumpSchedule(delay, callback)
-            if _G.__JVC_JUMP_RUNNER ~= jumpRunnerToken then return false end
-            local okTicker, ticker = pcall(require, "common.time_ticker")
-            if not okTicker or not ticker or type(ticker.AddTimerOnce) ~= "function" then
-                _G.JVC_JUMP_LAST_ERROR = "TIME_TICKER_UNAVAILABLE"
-                return false
+        -- Use the script's established maintenance pumps instead of a private
+        -- AddTimerOnce recursion. A failed one-shot timer previously stopped all
+        -- later High Jump refreshes; the shared pumps provide an independent retry.
+        local lastJumpTick = nil
+        local jumpStartedAt = nil
+        local function jumpClock(nowValue)
+            local now = tonumber(nowValue)
+            if not now or now ~= now or now == math.huge or now == -math.huge then
+                now = g_vipserver_ESPNow()
             end
-            local okSchedule, result = pcall(ticker.AddTimerOnce, delay, callback)
-            if not okSchedule or result == false then
-                _G.JVC_JUMP_LAST_ERROR = tostring(result)
-                return false
+            local tickClock = now
+            pcall(function()
+                if os and type(os.clock) == "function" then
+                    local clockValue = tonumber(os.clock())
+                    if clockValue and clockValue == clockValue and clockValue ~= math.huge
+                        and clockValue ~= -math.huge then
+                        tickClock = clockValue
+                    end
+                end
+            end)
+            return tickClock
+        end
+        jumpStartedAt = jumpClock(nil)
+        local jumpInitialDelayDone = false
+        _G.JVC_JumpTick = function(nowValue, force)
+            -- Use a monotonic clock for throttling so a stalled ESP world-time
+            -- fallback cannot freeze High Jump retries while the FastTick pump runs.
+            local tickClock = jumpClock(nowValue)
+            -- Preserve the original three-second startup grace period. An explicit
+            -- user toggle bypasses it and applies/restores immediately.
+            if not jumpInitialDelayDone then
+                if force == true or tickClock < jumpStartedAt or (tickClock - jumpStartedAt) >= 3.0 then
+                    jumpInitialDelayDone = true
+                else
+                    return true
+                end
             end
+            if force ~= true and lastJumpTick ~= nil and tickClock >= lastJumpTick
+                and (tickClock - lastJumpTick) < 0.45 then
+                return true
+            end
+            lastJumpTick = tickClock
+            if _G.JumpConfig and _G.JumpConfig.Enabled == true then
+                return ApplyJumpBoost()
+            end
+            jumpRestore()
             return true
         end
-
-        local function JumpLoop()
-            if _G.__JVC_JUMP_RUNNER ~= jumpRunnerToken then return end
-            if _G.JumpConfig and _G.JumpConfig.Enabled == true then
-                pcall(ApplyJumpBoost)
-            end
-            jumpSchedule(0.5, JumpLoop)
-        end
-
-        if not jumpSchedule(3.0, JumpLoop) then
-            -- Preserve the reference behavior as closely as possible if the initial timer is unavailable.
-            pcall(ApplyJumpBoost)
-        end
+        pcall(_G.JVC_JumpTick, nil)
     end
 
     local function g_vipserver_ESPGetCanvasLocalSize()
@@ -6262,6 +6302,7 @@ local function startBaselineHacks()
         if _G.__VIPShotESPRunner~=token then return end
         local now=g_vipserver_ESPNow()
         if type(_G.JVC_SpeedTick) == "function" then pcall(_G.JVC_SpeedTick, now) end
+        if type(_G.JVC_JumpTick) == "function" then pcall(_G.JVC_JumpTick, now) end
         local profiling=_G.g_vipserver_VIPShotESP.Profile and os and type(os.clock)=="function"
         local callbackStarted=profiling and os.clock() or nil
         ESPShared.Frame.Begin(now)
@@ -9531,6 +9572,7 @@ local function startBaselineHacks()
         if F and F.Dirty and F.Save then pcall(F.Save,true) end
         if _G.g_vipserver_OverlayTick then pcall(_G.g_vipserver_OverlayTick) end
         if type(_G.JVC_SpeedTick) == "function" then pcall(_G.JVC_SpeedTick) end
+        if type(_G.JVC_JumpTick) == "function" then pcall(_G.JVC_JumpTick) end
         local render=_G.__VIPShotESPRunner
         if not render or not render.Due then pcall(g_vipserver_ApplyiPadView) end
     end
