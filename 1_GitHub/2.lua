@@ -3907,22 +3907,102 @@ local function startBaselineHacks()
         ESPWidgetPool.Flush(ESPWidgetPool.V2)
         ESPWidgetPool.V2.Enabled=true
     end
-    local function g_vipserver_ESPGetCanvas()
-        if g_vipserver_ESPValid(g_vipserver_ShotESP.Canvas) then return g_vipserver_ShotESP.Canvas end
+    local g_vipserver_ESPUI_Tool = nil
+    local function g_vipserver_ESPResolveMainControlRoot()
         local root = nil
-        pcall(function()
-            local InGameUITools = require("GameLua.Mod.BaseMod.Common.UI.InGameUITools")
-            if InGameUITools and InGameUITools.GetMainControlBaseUI then root = InGameUITools.GetMainControlBaseUI() end
-        end)
+        local paths = {
+            "GameLua.Mod.BaseMod.Common.UI.InGameUITools",
+            "GameLua.Mod.BaseMod.Client.UI.InGameUITools",
+            "GameLua.Mod.D350.Client.UI.InGameUITools",
+            "GameLua.Mod.PlanPH.Client.UI.InGameUITools"
+        }
+        local function readRoot(tool)
+            local getter = nil
+            pcall(function() getter = tool and tool.GetMainControlBaseUI end)
+            if type(getter) ~= "function" then return nil end
+            local ok, value = pcall(getter)
+            return ok and g_vipserver_ESPValid(value) and value or nil
+        end
+        if g_vipserver_ESPUI_Tool then
+            root = readRoot(g_vipserver_ESPUI_Tool)
+        end
+        if not g_vipserver_ESPValid(root) then
+            g_vipserver_ESPUI_Tool = nil
+            for _, path in ipairs(paths) do
+                local okRequire, tool = pcall(require, path)
+                if okRequire and tool then
+                    local value = readRoot(tool)
+                    if g_vipserver_ESPValid(value) then
+                        g_vipserver_ESPUI_Tool = tool
+                        root = value
+                        break
+                    end
+                end
+            end
+        end
+        return g_vipserver_ESPValid(root) and root or nil
+    end
+
+    local function g_vipserver_ESPFindCanvas(root)
         if not g_vipserver_ESPValid(root) then return nil end
-        g_vipserver_ShotESP.RootUI = root
         local canvas = nil
         pcall(function()
-            if g_vipserver_ESPValid(root.CanvasPanel_0) then canvas = root.CanvasPanel_0
-            elseif g_vipserver_ESPValid(root.CanvasPanel_42) then canvas = root.CanvasPanel_42 end
+            if g_vipserver_ESPValid(root.CanvasPanel_0) then
+                canvas = root.CanvasPanel_0
+            elseif g_vipserver_ESPValid(root.CanvasPanel_42) then
+                canvas = root.CanvasPanel_42
+            end
         end)
-        if g_vipserver_ESPValid(canvas) then g_vipserver_ShotESP.Canvas = canvas return canvas end
+        if g_vipserver_ESPValid(canvas) then return canvas end
+
+        -- Some in-game HUD variants expose the canvas under a generated name.
+        local okNames, names = pcall(function() return root:GetChildNames() end)
+        if okNames and type(names) == "table" then
+            for _, name in ipairs(names) do
+                if tostring(name):lower():find("canvas", 1, true) then
+                    local candidate = nil
+                    pcall(function() candidate = root[name] end)
+                    if g_vipserver_ESPValid(candidate) then return candidate end
+                end
+            end
+        end
         return nil
+    end
+
+    local function g_vipserver_ESPGetCanvas(forceRefresh)
+        if forceRefresh ~= true
+            and g_vipserver_ESPValid(g_vipserver_ShotESP.RootUI)
+            and g_vipserver_ESPValid(g_vipserver_ShotESP.Canvas) then
+            return g_vipserver_ShotESP.Canvas
+        end
+
+        local root = g_vipserver_ESPResolveMainControlRoot()
+        if not g_vipserver_ESPValid(root) then
+            if g_vipserver_ESPValid(g_vipserver_ShotESP.Canvas)
+                or g_vipserver_ESPValid(g_vipserver_ShotESP.RootUI) then
+                g_vipserver_ESPResetWidgets()
+            end
+            return nil
+        end
+
+        local canvas = g_vipserver_ESPFindCanvas(root)
+        if not g_vipserver_ESPValid(canvas) then
+            if g_vipserver_ESPValid(g_vipserver_ShotESP.Canvas)
+                or g_vipserver_ESPValid(g_vipserver_ShotESP.RootUI) then
+                g_vipserver_ESPResetWidgets()
+            end
+            return nil
+        end
+
+        if g_vipserver_ShotESP.RootUI ~= root or g_vipserver_ShotESP.Canvas ~= canvas then
+            if g_vipserver_ESPValid(g_vipserver_ShotESP.Canvas)
+                or g_vipserver_ESPValid(g_vipserver_ShotESP.RootUI) then
+                g_vipserver_ESPResetWidgets()
+            end
+            g_vipserver_ShotESP.RootUI = root
+            g_vipserver_ShotESP.Canvas = canvas
+        end
+        return canvas
     end
     local function g_vipserver_ESPGetTemplateTextStyle()
         if g_vipserver_ESPValid(g_vipserver_ShotESP.TemplateFontObject) then
@@ -4064,7 +4144,7 @@ local function startBaselineHacks()
         end
 
         function SpeedHackButton.Create()
-            local canvas = g_vipserver_ESPGetCanvas()
+            local canvas = g_vipserver_ESPGetCanvas(true)
             if not speedValid(canvas) then return false end
             if SpeedHackButton._created and SpeedHackButton._canvas == canvas
                 and speedValid(SpeedHackButton._button) and speedValid(SpeedHackButton._bg)
@@ -4088,6 +4168,7 @@ local function startBaselineHacks()
                     pc = GameplayData.GetPlayerController()
                 end
             end)
+            if not speedValid(pc) then pc = g_vipserver_ESPGetController() end
             local width, height = 1920.0, 1080.0
             pcall(function()
                 local geometry = canvas:GetCachedGeometry()
@@ -4181,7 +4262,7 @@ local function startBaselineHacks()
         end
 
         function SpeedHackButton.Show()
-            local currentCanvas = g_vipserver_ESPGetCanvas()
+            local currentCanvas = g_vipserver_ESPGetCanvas(true)
             if not SpeedHackButton._created or not speedValid(SpeedHackButton._button)
                 or currentCanvas ~= SpeedHackButton._canvas then
                 if not SpeedHackButton.Create() then return false end
@@ -4269,24 +4350,39 @@ local function startBaselineHacks()
                 return true
             end
             lastSpeedTick = now
-            local pc
-            pcall(function()
-                if GameplayData and GameplayData.GetPlayerController then
-                    pc = GameplayData.GetPlayerController()
-                end
-            end)
-            local character
-            if speedValid(pc) then
-                pcall(function() character = pc:GetPlayerCharacterSafety() end)
-            end
-            if not speedValid(character) then
-                _G.JVC_SPEED_ENABLED = false
+
+            -- The active HUD canvas can be replaced when leaving Training Ground
+            -- and entering a live match. Refresh it before deciding button visibility.
+            local canvas = g_vipserver_ESPGetCanvas(true)
+            if not speedValid(canvas) then
                 speedRestore()
                 pcall(SpeedHackButton.Hide)
+                _G.JVC_SPEED_LAST_ERROR = "GAME_HUD_CANVAS_UNAVAILABLE"
                 return false
             end
 
+            -- Do not rely only on GetPlayerCharacterSafety(): on some match states it
+            -- can briefly return nil although GameplayData or the controller has a pawn.
+            local character = g_vipserver_ESPGetLocalCharacter()
+            if not speedValid(character) then
+                local pc = g_vipserver_ESPGetController()
+                if speedValid(pc) then
+                    pcall(function()
+                        if pc.GetPawn then character = pc:GetPawn() end
+                    end)
+                end
+            end
+
+            -- Keep the button visible while the local pawn is being initialized. The
+            -- enabled state is preserved and the modifier is applied when a pawn exists.
             pcall(SpeedHackButton.Show)
+            if not speedValid(character) then
+                speedRestore()
+                _G.JVC_SPEED_LAST_ERROR = "LOCAL_CHARACTER_TEMPORARILY_UNAVAILABLE"
+                speedButtonUpdate()
+                return false
+            end
+
             if _G.JVC_SPEED_ENABLED == true then
                 speedApply(character)
             else
