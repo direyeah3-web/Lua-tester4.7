@@ -2418,7 +2418,7 @@ local function startBaselineHacks()
     end
     local g_vipserver_EnsureHackMenu
     do
-        local VERSION = "LunarSettings.V9.22.CleanStack"
+        local VERSION = "LunarSettings.V9.23.SpeedHack"
         local function runtime()
             local state = _G.LunarNativeSettingsRuntime
             if type(state) ~= "table" then state = {}; _G.LunarNativeSettingsRuntime = state end
@@ -2587,6 +2587,16 @@ local function startBaselineHacks()
                     SetFunc=function(c,v) featureState().SetWall(value(c,v));return true end},
                 {Key="LunarIpad",UI=AliasMap.Switcher,Text="✦ iPad View  (3-finger gyro)",ExpandIndex=0,GetFunc=function() return _G.MWConfig.IpadView end,
                     SetFunc=function(c,v) featureState().SetIpad(value(c,v));return true end},
+                {Key="JVC_SpeedHack",UI=AliasMap.Switcher,Text="✦ SPEED HACK  (3.4x)",ExpandIndex=0,
+                    GetFunc=function() return _G.JVC_SPEED_ENABLED==true end,
+                    SetFunc=function(c,v)
+                        local enabled=(value(c,v)==true or value(c,v)==1)
+                        if type(_G.JVC_SpeedSetEnabled)=="function" then
+                            return _G.JVC_SpeedSetEnabled(enabled)
+                        end
+                        _G.JVC_SPEED_ENABLED=enabled
+                        return true
+                    end},
             }
             local function rangeItem(key,label,lo,hi,parent,get,set)
                 return {Key=key,UI=AliasMap.Slider,Text=label,Min=lo,Max=hi,ExpandHandle=parent,
@@ -3974,6 +3984,311 @@ local function startBaselineHacks()
         if not w then pcall(function() local x,y=pc:GetViewportSize(0,0);take(x,y) end) end
         return w or 2400.0,h or 1080.0
     end
+
+    -- JVC Speed Hack: adapted from the SpeedHackButton + SpeedRate system in
+    -- the reference file, using this script's own in-game ESP canvas.
+    do
+        local SPEED_RATE = 3.4
+        local state = _G._JVC_SPEED_STATE
+        if type(state) ~= "table" then
+            state = {modifyId = nil, char = nil}
+            _G._JVC_SPEED_STATE = state
+        end
+        if _G.JVC_SPEED_ENABLED == nil then _G.JVC_SPEED_ENABLED = false end
+
+        local lastSpeedTick = nil
+        local SpeedHackButton = type(_G.SpeedHackButton) == "table" and _G.SpeedHackButton or {}
+        SpeedHackButton._created = false
+        SpeedHackButton._shown = false
+        _G.SpeedHackButton = SpeedHackButton
+
+        local function speedValid(object)
+            if object == nil then return false end
+            if not slua or type(slua.isValid) ~= "function" then return false end
+            local ok, result = pcall(slua.isValid, object)
+            return ok and result == true
+        end
+
+        local function speedRemoveWidget(widget)
+            if speedValid(widget) then
+                pcall(function() widget:RemoveFromParent() end)
+            end
+        end
+
+        local function speedSetWidgetVisibility(widget, visibility)
+            if speedValid(widget) then
+                pcall(function() widget:SetWidgetVisibility(visibility) end)
+            end
+        end
+
+        local function speedSetSlot(canvas, widget, x, y, width, height, z)
+            local slot
+            local ok = pcall(function()
+                slot = canvas:AddChildToCanvas(widget)
+                assert(slot, "SPEED_WIDGET_SLOT_UNAVAILABLE")
+                slot:SetAutoSize(false)
+                slot:SetPosition(g_vipserver_ESPV2(x, y))
+                slot:SetSize(g_vipserver_ESPV2(width, height))
+                slot:SetZOrder(z or 1000)
+            end)
+            if not ok then return nil end
+            return slot
+        end
+
+        local function speedButtonUpdate()
+            local enabled = _G.JVC_SPEED_ENABLED == true
+            SpeedHackButton._held = enabled
+            if speedValid(SpeedHackButton._bg) then
+                pcall(function()
+                    SpeedHackButton._bg:SetBrushColor(enabled
+                        and g_vipserver_ESPColor(0.035, 0.36, 0.12, 0.96)
+                        or g_vipserver_ESPColor(0.07, 0.09, 0.13, 0.92))
+                end)
+            end
+            if speedValid(SpeedHackButton._label) then
+                pcall(function()
+                    SpeedHackButton._label:SetText(enabled and "SPEED 3.4x\nON" or "SPEED\nOFF")
+                end)
+            end
+        end
+
+        function SpeedHackButton.Create()
+            local canvas = g_vipserver_ESPGetCanvas()
+            if not speedValid(canvas) then return false end
+            if SpeedHackButton._created and SpeedHackButton._canvas == canvas
+                and speedValid(SpeedHackButton._button) and speedValid(SpeedHackButton._bg)
+                and speedValid(SpeedHackButton._label) then
+                local okParent, parent = pcall(function() return SpeedHackButton._button:GetParent() end)
+                if okParent and parent == canvas then return true end
+            end
+
+            speedRemoveWidget(SpeedHackButton._button)
+            speedRemoveWidget(SpeedHackButton._label)
+            speedRemoveWidget(SpeedHackButton._bg)
+            SpeedHackButton._created = false
+            SpeedHackButton._canvas = nil
+            SpeedHackButton._button = nil
+            SpeedHackButton._label = nil
+            SpeedHackButton._bg = nil
+
+            local pc
+            pcall(function()
+                if GameplayData and GameplayData.GetPlayerController then
+                    pc = GameplayData.GetPlayerController()
+                end
+            end)
+            local width, height = 1920.0, 1080.0
+            pcall(function()
+                local geometry = canvas:GetCachedGeometry()
+                local size = geometry and geometry:GetLocalSize()
+                if size and tonumber(size.X) and tonumber(size.Y) and size.X > 200 and size.Y > 200 then
+                    width, height = size.X, size.Y
+                end
+            end)
+            if width <= 200 or height <= 200 then
+                local vw, vh = g_vipserver_ESPViewport(pc)
+                if tonumber(vw) and tonumber(vh) and vw > 200 and vh > 200 then
+                    width, height = vw, vh
+                end
+            end
+
+            local buttonWidth, buttonHeight = 104.0, 58.0
+            local x = math.max(16.0, width * 0.025)
+            local y = math.max(90.0, height * 0.30)
+            local bg, label, button
+            local okCreate = pcall(function()
+                bg = CGame:NewObjectFromPath("/Script/UMG.Border", canvas)
+                assert(speedValid(bg), "SPEED_BACKGROUND_CREATE_FAILED")
+                bg:SetBrushColor(g_vipserver_ESPColor(0.07, 0.09, 0.13, 0.92))
+                bg:SetWidgetVisibility(UEnums.ESlateVisibility.HitTestInvisible)
+                assert(speedSetSlot(canvas, bg, x, y, buttonWidth, buttonHeight, 1000), "SPEED_BACKGROUND_SLOT_FAILED")
+
+                label = CGame:NewObjectFromPath("/Script/UMG.TextBlock", canvas)
+                assert(speedValid(label), "SPEED_LABEL_CREATE_FAILED")
+                label:SetText("SPEED\nOFF")
+                if SlateColor then
+                    label:SetColorAndOpacity(SlateColor(g_vipserver_ESPColor(1.0, 1.0, 1.0, 0.98)))
+                else
+                    label:SetColorAndOpacity(g_vipserver_ESPColor(1.0, 1.0, 1.0, 0.98))
+                end
+                pcall(function() label:SetJustification(1) end)
+                pcall(function()
+                    if label.Font then
+                        local font = label.Font
+                        font.Size = 12
+                        label.Font = font
+                    end
+                end)
+                label:SetWidgetVisibility(UEnums.ESlateVisibility.HitTestInvisible)
+                assert(speedSetSlot(canvas, label, x, y + 3.0, buttonWidth, buttonHeight - 3.0, 1001), "SPEED_LABEL_SLOT_FAILED")
+
+                button = CGame:NewObjectFromPath("/Script/UMG.Button", canvas)
+                assert(speedValid(button), "SPEED_BUTTON_CREATE_FAILED")
+                local transparent = g_vipserver_ESPColor(0.0, 0.0, 0.0, 0.0)
+                pcall(function() button:SetBackgroundColor(transparent) end)
+                pcall(function()
+                    if SlateColor then
+                        local clearSlate = SlateColor(transparent)
+                        button.WidgetStyle.Normal.TintColor = clearSlate
+                        button.WidgetStyle.Hovered.TintColor = clearSlate
+                        button.WidgetStyle.Pressed.TintColor = clearSlate
+                    end
+                end)
+                pcall(function() button.bIsFocusable = false end)
+                pcall(function() button.IsFocusable = false end)
+                button.OnClicked:Add(function()
+                    if type(_G.JVC_SpeedSetEnabled) == "function" then
+                        _G.JVC_SpeedSetEnabled(_G.JVC_SPEED_ENABLED ~= true)
+                    end
+                end)
+                button:SetWidgetVisibility(UEnums.ESlateVisibility.Visible)
+                assert(speedSetSlot(canvas, button, x, y, buttonWidth, buttonHeight, 1002), "SPEED_BUTTON_SLOT_FAILED")
+            end)
+            if not okCreate then
+                speedRemoveWidget(button)
+                speedRemoveWidget(label)
+                speedRemoveWidget(bg)
+                return false
+            end
+
+            SpeedHackButton._canvas = canvas
+            SpeedHackButton._button = button
+            SpeedHackButton._label = label
+            SpeedHackButton._bg = bg
+            SpeedHackButton._created = true
+            SpeedHackButton._shown = true
+            speedButtonUpdate()
+            return true
+        end
+
+        function SpeedHackButton.UpdateLabel()
+            speedButtonUpdate()
+        end
+
+        function SpeedHackButton.IsHeld()
+            return _G.JVC_SPEED_ENABLED == true
+        end
+
+        function SpeedHackButton.Show()
+            local currentCanvas = g_vipserver_ESPGetCanvas()
+            if not SpeedHackButton._created or not speedValid(SpeedHackButton._button)
+                or currentCanvas ~= SpeedHackButton._canvas then
+                if not SpeedHackButton.Create() then return false end
+            end
+            speedSetWidgetVisibility(SpeedHackButton._bg, UEnums.ESlateVisibility.HitTestInvisible)
+            speedSetWidgetVisibility(SpeedHackButton._label, UEnums.ESlateVisibility.HitTestInvisible)
+            speedSetWidgetVisibility(SpeedHackButton._button, UEnums.ESlateVisibility.Visible)
+            SpeedHackButton._shown = true
+            speedButtonUpdate()
+            return true
+        end
+
+        function SpeedHackButton.Hide()
+            speedSetWidgetVisibility(SpeedHackButton._bg, UEnums.ESlateVisibility.Collapsed)
+            speedSetWidgetVisibility(SpeedHackButton._label, UEnums.ESlateVisibility.Collapsed)
+            speedSetWidgetVisibility(SpeedHackButton._button, UEnums.ESlateVisibility.Collapsed)
+            SpeedHackButton._shown = false
+        end
+
+        local function speedRestore()
+            local character, modifyId = state.char, state.modifyId
+            if character and modifyId then
+                pcall(function()
+                    local comp = character.AttrModifyComp
+                    if comp and comp.RemoveModifyItemFromCache then
+                        comp:RemoveModifyItemFromCache(modifyId)
+                    end
+                end)
+            end
+            state.modifyId = nil
+            state.char = nil
+        end
+
+        local function speedApply(character)
+            if not speedValid(character) then return false end
+            local comp
+            pcall(function() comp = character.AttrModifyComp end)
+            if not comp then
+                _G.JVC_SPEED_LAST_ERROR = "ATTR_MODIFY_COMPONENT_UNAVAILABLE"
+                return false
+            end
+            if state.char ~= character then
+                speedRestore()
+                state.char = character
+            end
+            if state.modifyId ~= nil then return true end
+            local ok, modifyId = pcall(function()
+                return comp:AddModifyItemAndCache("SpeedRate", 0, SPEED_RATE, true, character, false)
+            end)
+            if ok and modifyId ~= nil and modifyId ~= false then
+                state.modifyId = modifyId
+                _G.JVC_SPEED_LAST_ERROR = nil
+                return true
+            end
+            _G.JVC_SPEED_LAST_ERROR = ok and "SPEED_MODIFIER_RETURNED_NO_ID" or tostring(modifyId)
+            return false
+        end
+
+        _G.JVC_SpeedSetEnabled = function(enabled)
+            _G.JVC_SPEED_ENABLED = enabled == true or enabled == 1
+            if not _G.JVC_SPEED_ENABLED then
+                speedRestore()
+            end
+            speedButtonUpdate()
+            if type(_G.JVC_SpeedTick) == "function" then pcall(_G.JVC_SpeedTick, nil, true) end
+            return true
+        end
+
+        _G.JVC_SpeedStatus = function()
+            return {
+                enabled = _G.JVC_SPEED_ENABLED == true,
+                rate = SPEED_RATE,
+                applied = state.modifyId ~= nil,
+                hasCharacter = state.char ~= nil,
+                hasButton = SpeedHackButton._created == true,
+                lastError = _G.JVC_SPEED_LAST_ERROR,
+            }
+        end
+
+        _G.JVC_SpeedTick = function(nowValue, force)
+            local now = tonumber(nowValue)
+            if not now then now = g_vipserver_ESPNow() end
+            if force ~= true and lastSpeedTick ~= nil and now >= lastSpeedTick
+                and (now - lastSpeedTick) < 0.45 then
+                return true
+            end
+            lastSpeedTick = now
+            local pc
+            pcall(function()
+                if GameplayData and GameplayData.GetPlayerController then
+                    pc = GameplayData.GetPlayerController()
+                end
+            end)
+            local character
+            if speedValid(pc) then
+                pcall(function() character = pc:GetPlayerCharacterSafety() end)
+            end
+            if not speedValid(character) then
+                _G.JVC_SPEED_ENABLED = false
+                speedRestore()
+                pcall(SpeedHackButton.Hide)
+                return false
+            end
+
+            pcall(SpeedHackButton.Show)
+            if _G.JVC_SPEED_ENABLED == true then
+                speedApply(character)
+            else
+                speedRestore()
+            end
+            speedButtonUpdate()
+            return true
+        end
+
+        -- Keep the button and effect state coherent on hot reload and first load.
+        pcall(_G.JVC_SpeedTick, nil, true)
+    end
+
     local function g_vipserver_ESPGetCanvasLocalSize()
         local canvas = g_vipserver_ESPGetCanvas()
         if not g_vipserver_ESPValid(canvas) then return nil, nil end
@@ -5626,6 +5941,7 @@ local function startBaselineHacks()
         local token=g_vipserver_ESPRunnerToken
         if _G.__VIPShotESPRunner~=token then return end
         local now=g_vipserver_ESPNow()
+        if type(_G.JVC_SpeedTick) == "function" then pcall(_G.JVC_SpeedTick, now) end
         local profiling=_G.g_vipserver_VIPShotESP.Profile and os and type(os.clock)=="function"
         local callbackStarted=profiling and os.clock() or nil
         ESPShared.Frame.Begin(now)
@@ -8894,6 +9210,7 @@ local function startBaselineHacks()
         local F=_G.LunarFeatures
         if F and F.Dirty and F.Save then pcall(F.Save,true) end
         if _G.g_vipserver_OverlayTick then pcall(_G.g_vipserver_OverlayTick) end
+        if type(_G.JVC_SpeedTick) == "function" then pcall(_G.JVC_SpeedTick) end
         local render=_G.__VIPShotESPRunner
         if not render or not render.Due then pcall(g_vipserver_ApplyiPadView) end
     end
@@ -9001,95 +9318,6 @@ local function startBaselineHacks()
             status=l and l.Status or "none"
         }
     end
-    -- JVC Speed system port: controlled by MWConfig.SpeedRunV2.
-    -- Uses the source system's SpeedRate modifier (3.4) and 0.50s ticker cadence.
-    do
-        local SPEED_RATE = 3.4
-        local speedState = _G._JVC_SPEED_STATE or { modifyId = nil, char = nil }
-        _G._JVC_SPEED_STATE = speedState
-
-        local function speedValid(value)
-            if value == nil then return false end
-            local ok, result = pcall(function()
-                if slua and slua.isValid then return slua.isValid(value) end
-                return value ~= nil
-            end)
-            return ok and result == true
-        end
-
-        local function speedRestore()
-            local character, modifyId = speedState.char, speedState.modifyId
-            if character and modifyId then
-                pcall(function()
-                    local comp = character.AttrModifyComp
-                    if comp and comp.RemoveModifyItemFromCache then
-                        comp:RemoveModifyItemFromCache(modifyId)
-                    end
-                end)
-            end
-            speedState.modifyId, speedState.char = nil, nil
-        end
-
-        local function speedApply(character)
-            if not speedValid(character) then return end
-            local comp
-            pcall(function() comp = character.AttrModifyComp end)
-            if not comp then return end
-            if speedState.char ~= character then
-                speedRestore()
-                speedState.char = character
-            end
-            if speedState.modifyId then return end
-            local ok, modifyId = pcall(function()
-                return comp:AddModifyItemAndCache("SpeedRate", 0, SPEED_RATE, true, character, false)
-            end)
-            if ok and modifyId ~= nil and modifyId ~= false then
-                speedState.modifyId = modifyId
-            end
-        end
-
-        _G.JVC_SpeedSetEnabled = function(enabled)
-            _G.MWConfig.SpeedRunV2 = enabled == true
-            if not _G.MWConfig.SpeedRunV2 then speedRestore() end
-            return _G.MWConfig.SpeedRunV2
-        end
-
-        local function speedTick()
-            local pc
-            pcall(function()
-                if GameplayData and GameplayData.GetPlayerController then
-                    pc = GameplayData.GetPlayerController()
-                end
-            end)
-            local character
-            if speedValid(pc) then
-                pcall(function() character = pc:GetPlayerCharacterSafety() end)
-            end
-            if not speedValid(character) then
-                speedRestore()
-                return
-            end
-            if _G.MWConfig and _G.MWConfig.SpeedRunV2 == true then
-                speedApply(character)
-            else
-                speedRestore()
-            end
-        end
-
-        local function speedLoop()
-            pcall(speedTick)
-            local okTicker, ticker = pcall(require, "common.time_ticker")
-            if okTicker and ticker and type(ticker.AddTimerOnce) == "function" then
-                pcall(ticker.AddTimerOnce, 0.50, speedLoop)
-            end
-        end
-
-        if not _G._JVC_SPEED_LOOP_STARTED then
-            _G._JVC_SPEED_LOOP_STARTED = true
-            speedLoop()
-        end
-    end
-
     g_vipserver_FastTick()
     g_vipserver_StartSettingsMaintenance()
     g_vipserver_ShotESP.Running=true
