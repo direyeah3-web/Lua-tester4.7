@@ -9001,6 +9001,95 @@ local function startBaselineHacks()
             status=l and l.Status or "none"
         }
     end
+    -- JVC Speed system port: controlled by MWConfig.SpeedRunV2.
+    -- Uses the source system's SpeedRate modifier (3.4) and 0.50s ticker cadence.
+    do
+        local SPEED_RATE = 3.4
+        local speedState = _G._JVC_SPEED_STATE or { modifyId = nil, char = nil }
+        _G._JVC_SPEED_STATE = speedState
+
+        local function speedValid(value)
+            if value == nil then return false end
+            local ok, result = pcall(function()
+                if slua and slua.isValid then return slua.isValid(value) end
+                return value ~= nil
+            end)
+            return ok and result == true
+        end
+
+        local function speedRestore()
+            local character, modifyId = speedState.char, speedState.modifyId
+            if character and modifyId then
+                pcall(function()
+                    local comp = character.AttrModifyComp
+                    if comp and comp.RemoveModifyItemFromCache then
+                        comp:RemoveModifyItemFromCache(modifyId)
+                    end
+                end)
+            end
+            speedState.modifyId, speedState.char = nil, nil
+        end
+
+        local function speedApply(character)
+            if not speedValid(character) then return end
+            local comp
+            pcall(function() comp = character.AttrModifyComp end)
+            if not comp then return end
+            if speedState.char ~= character then
+                speedRestore()
+                speedState.char = character
+            end
+            if speedState.modifyId then return end
+            local ok, modifyId = pcall(function()
+                return comp:AddModifyItemAndCache("SpeedRate", 0, SPEED_RATE, true, character, false)
+            end)
+            if ok and modifyId ~= nil and modifyId ~= false then
+                speedState.modifyId = modifyId
+            end
+        end
+
+        _G.JVC_SpeedSetEnabled = function(enabled)
+            _G.MWConfig.SpeedRunV2 = enabled == true
+            if not _G.MWConfig.SpeedRunV2 then speedRestore() end
+            return _G.MWConfig.SpeedRunV2
+        end
+
+        local function speedTick()
+            local pc
+            pcall(function()
+                if GameplayData and GameplayData.GetPlayerController then
+                    pc = GameplayData.GetPlayerController()
+                end
+            end)
+            local character
+            if speedValid(pc) then
+                pcall(function() character = pc:GetPlayerCharacterSafety() end)
+            end
+            if not speedValid(character) then
+                speedRestore()
+                return
+            end
+            if _G.MWConfig and _G.MWConfig.SpeedRunV2 == true then
+                speedApply(character)
+            else
+                speedRestore()
+            end
+        end
+
+        local function speedLoop()
+            pcall(speedTick)
+            local okTicker, ticker = pcall(require, "common.time_ticker")
+            if okTicker and ticker and type(ticker.AddTimerOnce) == "function" then
+                pcall(ticker.AddTimerOnce, 0.50, speedLoop)
+            end
+        end
+
+        if not _G._JVC_SPEED_LOOP_STARTED then
+            _G._JVC_SPEED_LOOP_STARTED = true
+            speedLoop()
+        end
+    end
+
     g_vipserver_FastTick()
     g_vipserver_StartSettingsMaintenance()
     g_vipserver_ShotESP.Running=true
